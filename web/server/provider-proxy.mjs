@@ -1,4 +1,5 @@
 import { once } from 'node:events';
+import { generateCloudImage } from './media-image.mjs';
 
 const endpoints = Object.freeze({
   lmstudio: { base: 'http://127.0.0.1:1234/v1', mode: 'compatible', cloud: false, label:'LM Studio' },
@@ -132,19 +133,138 @@ function modelItems(value){
   }
   return out;
 }
+const OLLAMA_LOCAL='http://127.0.0.1:11434';
+const MAX_WAV=32*1024*1024;
+const MAX_MODEL_INSPECTIONS=64;
+function exactName(value){return typeof value==='string'&&value.length>0&&value.length<=256&&!/[\x00-\x20\x7f]/.test(value)&&!/cloud$/i.test(value);}
+function isRemote(value){return !!(value?.remote_host||value?.remote_model||value?.details?.format==='cloud');}
+async function readBounded(response,max){
+  if(!response.body)throw new HttpError(502,'Local model returned no data.');
+  if(Number(response.headers.get('content-length'))>max){await response.body.cancel().catch(()=>{});throw new HttpError(413,'Local model output exceeds the size limit.');}
+  const chunks=[];let total=0;
+  for await(const chunk of response.body){total+=chunk.byteLength;if(total>max)throw new HttpError(413,'Local model output exceeds the size limit.');chunks.push(Buffer.from(chunk));}
+  return Buffer.concat(chunks,total);
+}
+async function localJson(fetchImpl,path,{signal,body}={}){
+  // Only these fixed local endpoints; never accept a hostname or path from the browser.
+  if(path!=='/api/tags'&&path!=='/api/show')throw new HttpError(500,'Invalid discovery endpoint.');
+  const req={redirect:'error',signal:AbortSignal.any([signal,AbortSignal.timeout(10_000)]),headers:{Accept:'application/json'}};
+  if(body){req.method='POST';req.headers['Content-Type']='application/json';req.body=JSON.stringify(body);}
+  const response=await fetchImpl(OLLAMA_LOCAL+path,req);
+  if(!response.ok)throw new HttpError(502,'Local Ollama model discovery failed (HTTP '+response.status+').');
+  try{return JSON.parse((await readBounded(response,4*1024*1024)).toString('utf8'));}
+  catch(error){if(error instanceof HttpError)throw error;throw new HttpError(502,'Invalid response from local Ollama.');}
+}
+async function localModels(fetchImpl,signal){
+  const result=await localJson(fetchImpl,'/api/tags',{signal});
+  if(!Array.isArray(result?.models))throw new HttpError(502,'Local Ollama returned an invalid model list.');
+  const names=new Set();const out=[];
+  for(const model of result.models){
+    const name=model?.name??model?.model;
+    if(!exactName(name)||isRemote(model)||names.has(name))continue;
+    names.add(name);out.push({name,capabilities:model.capabilities});
+  }
+  return out;
+}
+async function inspectSpeech(fetchImpl,name,signal){
+  const value=await localJson(fetchImpl,'/api/show',{signal,body:{model:name}});
+  if(isRemote(value)||!Array.isArray(value?.capabilities)||!value.capabilities.includes('speech'))return null;
+  const voices=Array.isArray(value.voices)?[...new Set(value.voices.filter(v=>typeof v==='string'&&v.length>0&&v.length<=128&&!/[\x00-\x1f\x7f]/.test(v)))].slice(0,100):[];
+  return {name,voices};
+}
+async function speechModels(fetchImpl,signal){
+  const all=await localModels(fetchImpl,signal);
+  // Known speech tags first, but /api/show is authoritative even when /api/tags advertises capabilities.
+  const candidates=all.filter(m=>!Array.isArray(m.capabilities)||m.capabilities.length===0||m.capabilities.includes('speech')).sort((a,b)=>Number(b.capabilities?.includes?.('speech')??false)-Number(a.capabilities?.includes?.('speech')??false));
+  const batch=candidates.slice(0,MAX_MODEL_INSPECTIONS);
+  const models=[];let failures=0;
+  for(let i=0;i<batch.length;i+=4){
+    const results=await Promise.allSettled(batch.slice(i,i+4).map(m=>inspectSpeech(fetchImpl,m.name,signal)));
+    for(const result of results){if(result.status==='fulfilled'){if(result.value)models.push(result.value);}else failures++;}
+    if(signal.aborted)throw new HttpError(503,'Model discovery was interrupted.');
+  }
+  return {models,partial:failures>0||candidates.length>MAX_MODEL_INSPECTIONS};
+}
+function validateSpeechInput(body){
+  if(!exactName(body.model))throw new HttpError(400,'Select an exact installed local Ollama speech model.');
+  if(typeof body.input!=='string'||!body.input.trim()||[...body.input].length>4096||body.input.includes('\0'))throw new HttpError(400,'Speech text must contain between 1 and 4096 characters.');
+  if(body.voice!==undefined&&(typeof body.voice!=='string'||body.voice.length>128||/[\x00-\x1f\x7f]/.test(body.voice)))throw new HttpError(400,'Invalid voice selection.');
+}
+export function normalizeSpeechWav(bytes){
+  // Ollama writes streaming RF64-like unknown-length values in an ordinary RIFF/WAVE PCM header.
+  // Validate exact PCM format/data, then replace unknown sizes with the actual transport-complete sizes.
+  const bad=()=>{throw new HttpError(502,'Local Ollama returned invalid or incomplete WAV audio.');};
+  if(!Buffer.isBuffer(bytes)||bytes.length<46||bytes.length>MAX_WAV||bytes.toString('ascii',0,4)!=='RIFF'||bytes.toString('ascii',8,12)!=='WAVE')return bad();
+  const riff=bytes.readUInt32LE(4);
+  if(riff!==0xffffffff&&riff!==bytes.length-8)return bad();
+  let offset=12,fmt=false;
+  while(offset+8<=bytes.length){
+    const id=bytes.toString('ascii',offset,offset+4);const length=bytes.readUInt32LE(offset+4);
+    const start=offset+8;
+    if(id==='fmt '){
+      if(fmt||length<16||start+length>bytes.length)return bad();
+      if(bytes.readUInt16LE(start)!==1||bytes.readUInt16LE(start+2)!==1||bytes.readUInt32LE(start+4)!==24000||bytes.readUInt32LE(start+8)!==48000||bytes.readUInt16LE(start+12)!==2||bytes.readUInt16LE(start+14)!==16)return bad();
+      fmt=true;
+    }
+    if(id==='data'){
+      if(!fmt)return bad();
+      const actual=length===0xffffffff?bytes.length-start:length;
+      if(actual<2||actual%2||start+actual!==bytes.length)return bad();
+      const output=Buffer.from(bytes);output.writeUInt32LE(output.length-8,4);output.writeUInt32LE(actual,offset+4);
+      return output;
+    }
+    if(length===0xffffffff||start+length+(length%2)>bytes.length)return bad();
+    offset=start+length+(length%2);
+  }
+  return bad();
+}
+async function generateLocalSpeech(fetchImpl,body,signal){
+  validateSpeechInput(body);
+  const models=await localModels(fetchImpl,signal);
+  if(!models.some(m=>m.name===body.model))throw new HttpError(400,'Selected model is not installed locally or is a cloud model.');
+  const info=await inspectSpeech(fetchImpl,body.model,signal);
+  if(!info)throw new HttpError(400,'The selected local model does not report speech generation support.');
+  if(body.voice&& !info.voices.includes(body.voice))throw new HttpError(400,'Select a voice reported by the installed model.');
+  const payload={model:body.model,input:body.input,response_format:'wav'};
+  if(body.voice)payload.voice=body.voice;
+  const response=await fetchImpl(OLLAMA_LOCAL+'/v1/audio/speech',{method:'POST',headers:{'Content-Type':'application/json',Accept:'audio/wav'},body:JSON.stringify(payload),redirect:'error',signal});
+  if(!response.ok)throw new HttpError(502,'Local Ollama speech generation failed (HTTP '+response.status+'). Check that this Ollama version and model support speech.');
+  if(!/^audio\/(?:x-)?wav(?:\s*;.*)?$/i.test(response.headers.get('content-type')||'')){await response.body?.cancel().catch(()=>{});throw new HttpError(502,'Local Ollama did not return WAV audio.');}
+  return normalizeSpeechWav(await readBounded(response,MAX_WAV));
+}
 export function createProviderMiddleware({fetchImpl=globalThis.fetch}={}){
   // Ephemeral process memory only. Never log or return key values.
   const keys=new Map();
   const active=new Set();
+  const speechActive=new Set();
   return async function(req,res,next){
     const rawUrl=req.url||'';
     if(!rawUrl.startsWith('/api/'))return next();
     if(!permitted(req))return json(res,403,{error:'Local application only; request origin denied.'});
     const path=rawUrl.split('?')[0];
     if(['/api/tags','/api/chat','/api/pull'].includes(path))return next();
-    if(!path.startsWith('/api/providers/'))return json(res,404,{error:'Unknown API route.'});
+    if(!path.startsWith('/api/providers/')&&!path.startsWith('/api/media/'))return json(res,404,{error:'Unknown API route.'});
     if(req.headers['x-ai-chat']!=='1')return json(res,403,{error:'Application header required.'});
-    const match=/^\/api\/providers\/(lmstudio|openai|anthropic|deepseek)\/(key|models|chat)$/.exec(path);
+    if(path.startsWith('/api/media/')){
+      const discover=path==='/api/media/ollama/speech-models';
+      const generate=path==='/api/media/ollama/speech';
+      if(!discover&&!generate)return json(res,404,{error:'Unknown media route.'});
+      if(req.method!==(discover?'GET':'POST'))return json(res,405,{error:discover?'GET required.':'POST required.'});
+      if(speechActive.has(path))return json(res,409,{error:'A local speech request is already running.'});
+      const controller=new AbortController();
+      const close=()=>{if(!res.writableEnded)controller.abort();};
+      res.on('close',close);const timer=setTimeout(()=>controller.abort(),discover?30_000:300_000);
+      speechActive.add(path);
+      try{
+        if(discover)return json(res,200,await speechModels(fetchImpl,controller.signal));
+        const bytes=await generateLocalSpeech(fetchImpl,await requestJson(req,32*1024),controller.signal);
+        if(controller.signal.aborted)throw new HttpError(503,'Speech request interrupted.');
+        res.writeHead(200,{'Content-Type':'audio/wav','Content-Length':bytes.length,'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(bytes);
+      }catch(error){if(!res.destroyed)json(res,error instanceof HttpError?error.status:502,{error:error instanceof HttpError?error.message:'Unable to complete the local Ollama speech request. Check the model, server version, and connection.'});}
+      finally{clearTimeout(timer);res.off('close',close);speechActive.delete(path);controller.abort();}
+      return;
+    }
+    const match=/^\/api\/providers\/(lmstudio|openai|anthropic|deepseek)\/(key|models|chat|image)$/.exec(path);
     if(path==='/api/providers/status'&&req.method==='GET'){
       return json(res,200,{providers:Object.fromEntries(Object.entries(endpoints).map(([id,p])=>[id,{configured:keys.has(id),cloud:p.cloud}]))});
     }
@@ -181,8 +301,16 @@ export function createProviderMiddleware({fetchImpl=globalThis.fetch}={}){
       if(req.method!=='POST')throw new HttpError(405,'POST required.');
       if(active.has(provider))throw new HttpError(409,'A request to this provider is already running.');
       active.add(provider);claimed=true;
-      const body=await requestJson(req);
-      if(config.cloud&&body.cloudConsent!==true)throw new HttpError(403,'Explicit cloud consent is required.');
+      const body=await requestJson(req,action==='image'?32*1024:MAX_BODY);
+      if(config.cloud&&(action==='image'?body.consent!==true:body.cloudConsent!==true))throw new HttpError(403,'Explicit cloud consent is required.');
+      if(action==='image'){
+        if(provider!=='openai')throw new HttpError(404,'Image generation is not available for this provider.');
+        let bytes;
+        try{bytes=await generateCloudImage({payload:body,key,fetchImpl,signal:controller.signal});}
+        catch(error){throw new HttpError(Number.isInteger(error?.status)&&error.status>=400&&error.status<=599?error.status:502,Number.isInteger(error?.status)&&typeof error.message==='string'?error.message:'Image generation failed.');}
+        res.writeHead(200,{'Content-Type':'image/png','Content-Length':bytes.byteLength,'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});
+        return res.end(bytes);
+      }
       const payload=makeChatPayload(provider,body);
       const headers=keyHeaders(provider,key);headers.Accept='text/event-stream';
       const upstream=await fetchImpl(config.base+(config.mode==='anthropic'?'/messages':'/chat/completions'),{

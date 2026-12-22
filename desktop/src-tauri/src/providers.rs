@@ -153,6 +153,42 @@ impl ProviderStore{
     }
 }
 
+#[derive(Clone,Copy,Debug,Deserialize,Serialize,PartialEq,Eq)]
+#[serde(rename_all="snake_case")]
+pub enum MediaKind{Speech,Image}
+pub const MAX_MEDIA_BYTES:usize=8*1024*1024;
+pub fn documented_image_model(model:&str)->bool{
+    matches!(model,"gpt-image-2.6-flare"|"gpt-image-2.6-sunburst"|"gpt-image-2.5-flare"|"gpt-image-2.5-sunburst")
+}
+pub fn media_input(kind:MediaKind,text:&str)->Result<()>{
+    let limit=if kind==MediaKind::Speech{4096}else{4000};
+    if text.trim().is_empty()||text.chars().count()>limit||text.contains('\0'){return Err(format!("Enter 1–{limit} characters of non-empty text"))}Ok(())
+}
+pub fn ollama_has_speech(value:&Value)->bool{
+    !["remote_model","remote_host"].iter().any(|k|value.get(*k).and_then(Value::as_str).is_some_and(|s|!s.is_empty()))&&
+    value.get("capabilities").and_then(Value::as_array).is_some_and(|a|a.iter().any(|v|v.as_str()==Some("speech")))
+}
+pub fn pcm_to_wav(pcm:Vec<u8>)->Result<Vec<u8>>{
+    if pcm.is_empty()||pcm.len()%2!=0||pcm.len()>MAX_MEDIA_BYTES-44||pcm.starts_with(b"RIFF"){return Err("Speech server returned invalid or oversized PCM audio".into())}
+    let size=pcm.len() as u32;let mut wav=Vec::with_capacity(pcm.len()+44);
+    wav.extend_from_slice(b"RIFF");wav.extend_from_slice(&(36+size).to_le_bytes());wav.extend_from_slice(b"WAVEfmt ");wav.extend_from_slice(&16u32.to_le_bytes());wav.extend_from_slice(&1u16.to_le_bytes());wav.extend_from_slice(&1u16.to_le_bytes());wav.extend_from_slice(&24000u32.to_le_bytes());wav.extend_from_slice(&48000u32.to_le_bytes());wav.extend_from_slice(&2u16.to_le_bytes());wav.extend_from_slice(&16u16.to_le_bytes());wav.extend_from_slice(b"data");wav.extend_from_slice(&size.to_le_bytes());wav.extend_from_slice(&pcm);Ok(wav)
+}
+pub fn decode_b64_image(text:&str)->Result<Vec<u8>>{
+ if text.is_empty()||text.len()%4!=0||text.len()>MAX_MEDIA_BYTES*4/3+8{return Err("Invalid or oversized base64 image".into())}
+ let value=|b:u8|match b{b'A'..=b'Z'=>Some(b-b'A'),b'a'..=b'z'=>Some(b-b'a'+26),b'0'..=b'9'=>Some(b-b'0'+52),b'+'=>Some(62),b'/'=>Some(63),_=>None};
+ let mut out=Vec::with_capacity(text.len()/4*3);let chunks=text.as_bytes().chunks_exact(4);let total=text.len()/4;
+ for (i,q) in chunks.enumerate(){
+  let a=value(q[0]).ok_or("Invalid base64 image")?;let b=value(q[1]).ok_or("Invalid base64 image")?;
+  out.push((a<<2)|(b>>4));
+  if q[2]==b'=' {if q[3]!=b'='||i+1!=total||b&15!=0{return Err("Invalid base64 padding".into())}continue;}
+  let c=value(q[2]).ok_or("Invalid base64 image")?;out.push((b<<4)|(c>>2));
+  if q[3]==b'=' {if i+1!=total||c&3!=0{return Err("Invalid base64 padding".into())}continue;}
+  let d=value(q[3]).ok_or("Invalid base64 image")?;out.push((c<<6)|d);
+ }
+ if out.len()>MAX_MEDIA_BYTES||out.len()<45||!out.starts_with(b"\x89PNG\r\n\x1a\n")||&out[8..12]!=13u32.to_be_bytes().as_slice()||&out[12..16]!=b"IHDR"||&out[16..20]!=1024u32.to_be_bytes().as_slice()||&out[20..24]!=1024u32.to_be_bytes().as_slice()||!out.ends_with(b"\0\0\0\0IEND\xaeB`\x82"){
+  return Err("Image API did not return the expected bounded 1024 × 1024 PNG".into());
+ }Ok(out)
+}
 #[cfg(feature="provider-http")]
 pub mod http{
     use super::*;
@@ -213,6 +249,27 @@ pub mod http{
         let value=fetch_json(response,p,2*1024*1024)?;
         parse_response(p,&value,structured)
     }
+    pub fn speech_supported(model:&str)->Result<bool>{
+        if !valid_model_id(model){return Err("Invalid model identifier".into())}
+        let req=client(Provider::Ollama)?.post("http://127.0.0.1:11434/api/show").timeout(Duration::from_secs(15)).json(&json!({"model":model}));
+        let response=req.send().map_err(|_|"Ollama local capability check unavailable")?;
+        Ok(ollama_has_speech(&fetch_json(response,Provider::Ollama,1024*1024)?))
+    }
+    pub fn generate_speech(model:&str,text:&str)->Result<Vec<u8>>{
+        media_input(MediaKind::Speech,text)?;if !speech_supported(model)?{return Err("Selected installed Ollama model does not advertise speech generation. No audio was requested.".into())}
+        let response=client(Provider::Ollama)?.post("http://127.0.0.1:11434/v1/audio/speech").json(&json!({"model":model,"input":text,"response_format":"pcm"})).send().map_err(|_|"Ollama speech request unavailable")?;
+        let status=response.status();if !status.is_success(){return Err(format!("Ollama speech HTTP {}. This OS/model may not support speech.",status.as_u16()))}
+        let mime=response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v|v.to_str().ok()).unwrap_or("").split(';').next().unwrap_or("").trim();
+        if !matches!(mime,"audio/pcm"|"audio/l16"|"audio/L16"|"audio/raw"|"application/octet-stream"){return Err("Ollama did not return PCM audio".into())}
+        let mut data=Vec::new();response.take(MAX_MEDIA_BYTES as u64).read_to_end(&mut data).map_err(|_|"Speech stream did not complete")?;pcm_to_wav(data)
+    }
+    pub fn generate_openai_image(key:&str,model:&str,prompt:&str)->Result<Vec<u8>>{
+        media_input(MediaKind::Image,prompt)?;if !documented_image_model(model){return Err("This is not a supported exact GPT Image model".into())}
+        let req=client(Provider::Openai)?.post("https://api.openai.com/v1/images/generations").json(&json!({"model":model,"prompt":prompt,"n":1,"size":"1024x1024","quality":"low","output_format":"png"}));
+        let response=authorize(req,Provider::Openai,Some(key))?.send().map_err(|_|"Image generation failed or timed out; no retry or fallback was attempted")?;
+        let data=fetch_json(response,Provider::Openai,12*1024*1024)?;
+        decode_b64_image(data.pointer("/data/0/b64_json").and_then(Value::as_str).ok_or("Provider returned no image bytes")?)
+    }
     #[cfg(test)] mod tests{
         use super::*;
         #[test] fn request_auth_is_provider_specific(){
@@ -265,6 +322,14 @@ mod tests{
         assert_eq!(parse_response(Provider::Ollama,&json!({"message":{"content":"hello"}}),false).unwrap(),"hello");
         assert_eq!(parse_response(Provider::Anthropic,&json!({"content":[{"type":"thinking","thinking":"omit"},{"type":"text","text":"hello"}],"stop_reason":"end_turn"}),false).unwrap(),"hello");
         assert!(parse_response(Provider::Deepseek,&json!({"choices":[{"message":{"content":"{"},"finish_reason":"length"}]}),true).is_err());
+    }
+    #[test]fn media_validates_capability_and_real_pcm(){
+      assert!(ollama_has_speech(&json!({"capabilities":["speech"]})));
+      assert!(!ollama_has_speech(&json!({"capabilities":["completion"]})));
+      assert!(!ollama_has_speech(&json!({"capabilities":["speech"],"remote_host":"example"})));
+      let wav=pcm_to_wav(vec![1,0,2,0]).unwrap();assert_eq!(&wav[..4],b"RIFF");assert_eq!(&wav[24..28],&24000u32.to_le_bytes());assert_eq!(&wav[44..],&[1,0,2,0]);assert!(pcm_to_wav(vec![1]).is_err());
+      assert!(documented_image_model("gpt-image-2.6-flare"));assert!(!documented_image_model("gpt-image-1.5"));
+      assert!(decode_b64_image("PHNjcmlwdD4=").is_err());assert!(decode_b64_image("a===").is_err());assert!(media_input(MediaKind::Speech,"").is_err());
     }
     #[test]fn key_isolation_revocation_and_expiry(){
         let mut s=ProviderStore::default();assert!(s.credentials(Provider::Openai).is_err());

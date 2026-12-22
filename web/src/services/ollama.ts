@@ -58,6 +58,7 @@ export const buildSystemPrompt = (
   }
 
   parts.push('For code, use separate fenced Markdown blocks with the correct language. Label each file with its relative filename immediately before its block. Put terminal commands in separate bash, sh, or powershell blocks; omit prompt prefixes, and keep command output in separate text blocks. Never claim commands were run or code tested unless given verified results.');
+  parts.push('When the user asks for a standalone written deliverable such as a story, script, screenplay, email, article, letter, poem, speech, lyrics, document, prompt, report or social post, put only the finished deliverable in a separate top-level fenced Markdown block with info string artifact:story, artifact:script, artifact:screenplay, artifact:email, artifact:article, artifact:letter, artifact:poem, artifact:speech, artifact:lyrics, artifact:document, artifact:prompt, artifact:report, artifact:post or artifact:other. Close the fence completely. Keep explanations and conversational text outside it. Do not place source code or terminal commands in an artifact fence; keep ordinary explanations in normal Markdown. Never claim to create actual audio, image or video files from text alone.');
   return parts.join(' ');
 };
 

@@ -280,6 +280,98 @@ fn conversation_history(window:WebviewWindow,state:State<'_,MemoryShared>)->R<ai
 fn save_conversation_history(window:WebviewWindow,state:State<'_,MemoryShared>,data:ai_chat_desktop::memory::ConversationHistory)->R<()>{guard(&window)?;state.try_lock().map_err(error)?.save_history(&data)}
 #[tauri::command]
 async fn clear_conversation_history(window:WebviewWindow,app:AppHandle)->R<()>{guard(&window)?;background(move||{if !confirm(&app,"Clear conversation history?","Remove local projects and conversation history. Project files and saved project memories are not affected.".into(),"Clear history"){return Err("Cancelled".into());}app.state::<MemoryShared>().try_lock().map_err(error)?.save_history(&ai_chat_desktop::memory::ConversationHistory::default())}).await}
+use ai_chat_desktop::system_tasks::{SystemTask,SystemSpec,SystemResult};
+#[tauri::command]
+fn system_task_catalog(window:WebviewWindow)->R<Vec<SystemSpec>>{guard(&window)?;Ok(SystemTask::ALL.iter().map(|task|task.spec()).collect())}
+#[tauri::command]
+async fn run_system_task(window:WebviewWindow,app:AppHandle,task:SystemTask)->R<SystemResult>{
+ guard(&window)?;
+ background(move||{
+  let spec=task.spec();let exact=spec.commands.iter().map(|c|c.join(" ")).collect::<Vec<_>>().join("\n");
+  if spec.category!="guide"&&!confirm(&app,"Approve this system task?",format!("{}\n\n{}\n\n{}\n\nSystem action is separate from project permissions. {}",spec.title,spec.description,exact,if spec.admin{"Runs via your trusted OS console or terminal; approve any native authentication there, never in StoneContext."}else{"No administrative privilege is requested."}),"Approve this action"){return Err("System task approval cancelled".into())}
+  ai_chat_desktop::system_tasks::execute(task,&spec)
+ }).await
+}
+#[tauri::command]
+async fn android_avd_inventory(window:WebviewWindow,app:AppHandle)->R<ai_chat_desktop::system_tasks::AndroidInventory>{
+ guard(&window)?;background(move||{
+  if !confirm(&app,"List installed Android virtual devices?","Read only the standard SDK emulator's -list-avds output. This does not launch a virtual device or access physical phones.".into(),"List virtual devices"){return Err("Cancelled".into())}
+  ai_chat_desktop::system_tasks::list_android_avds()
+ }).await
+}
+#[tauri::command]
+async fn launch_android_avd(window:WebviewWindow,app:AppHandle,name:String)->R<SystemResult>{
+ guard(&window)?;background(move||{
+  let reviewed=ai_chat_desktop::system_tasks::list_android_avds()?;
+  if !ai_chat_desktop::system_tasks::valid_avd(&name)||!reviewed.avds.contains(&name){return Err("Select one installed virtual device from the list".into())}
+  if !confirm(&app,"Approve Android emulator launch?",format!("Exact local command:\n{} -avd {}\n\nLaunches only the selected installed virtual device. Boot readiness remains unverified.",reviewed.executable,name),"Launch emulator"){return Err("Cancelled".into())}
+  ai_chat_desktop::system_tasks::launch_android_avd(&name,&reviewed)
+ }).await
+}
+#[tauri::command]
+async fn save_text_artifact(window:WebviewWindow,app:AppHandle,kind:String,content:String)->R<()>{
+ guard(&window)?;
+ if !["story","script","screenplay","email","article","letter","poem","speech","lyrics","document","prompt","report","post","other"].contains(&kind.as_str())||content.trim().is_empty()||content.len()>256*1024||content.contains('\0'){return Err("Invalid or oversized text deliverable".into())}
+ background(move||{
+  use std::io::Write;
+  let path=app.dialog().file().set_file_name(format!("stonecontext-{kind}.txt")).add_filter("Plain text",&["txt"]).blocking_save_file().ok_or("Save cancelled")?.into_path().map_err(error)?;
+  if path.extension().and_then(|s|s.to_str()).map(|s|s.eq_ignore_ascii_case("txt"))!=Some(true){return Err("Choose a .txt file name".into())}
+  let mut opts=std::fs::OpenOptions::new();opts.write(true).create_new(true);
+  #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);}
+  let mut file=opts.open(path).map_err(|e|format!("Choose a new file name; existing files are never overwritten: {e}"))?;file.write_all(content.as_bytes()).map_err(error)?;Ok(())
+ }).await
+}
+use ai_chat_desktop::providers::{MediaKind,media_input,documented_image_model,MAX_MEDIA_BYTES};
+#[derive(Default)]struct MediaVault(std::collections::VecDeque<(String,MediaKind,Vec<u8>)>);
+type MediaShared=Mutex<MediaVault>;
+#[tauri::command]
+async fn media_models(window:WebviewWindow,app:AppHandle,kind:MediaKind)->R<Vec<String>>{
+ guard(&window)?;background(move||{let state=app.state::<ProviderShared>();let provider=if kind==MediaKind::Speech{Provider::Ollama}else{Provider::Openai};let mut models=model_catalog(&state,provider,true)?;if kind==MediaKind::Image{models.retain(|id|documented_image_model(id))}Ok(models)}).await
+}
+#[tauri::command]
+async fn media_model_supported(window:WebviewWindow,app:AppHandle,kind:MediaKind,model:String)->R<bool>{
+ guard(&window)?;background(move||{let provider=if kind==MediaKind::Speech{Provider::Ollama}else{Provider::Openai};let state=app.state::<ProviderShared>();if !model_catalog(&state,provider,false)?.contains(&model){return Ok(false)}
+ if kind==MediaKind::Speech{provider_http::speech_supported(&model)}else{Ok(documented_image_model(&model))}
+ }).await
+}
+#[tauri::command]
+async fn generate_media(window:WebviewWindow,app:AppHandle,id:String,kind:MediaKind,model:String,text:String)->R<tauri::ipc::Response>{
+ guard(&window)?;media_input(kind,&text)?;if uuid::Uuid::parse_str(&id).is_err(){return Err("Invalid media identifier".into())}
+ background(move||{
+  let p=if kind==MediaKind::Speech{Provider::Ollama}else{Provider::Openai};
+  let state=app.state::<ProviderShared>();let (key,revision)=state.try_lock().map_err(error)?.credentials(p)?;
+  if !model_catalog(&state,p,false)?.contains(&model){return Err("Selected exact media model is unavailable".into())}
+  let description=if kind==MediaKind::Speech{
+   if !provider_http::speech_supported(&model)?{return Err("This Ollama model does not advertise speech output".into())}
+   format!("Send only the reviewed {} characters to installed Ollama model {} at 127.0.0.1:11434. Generate WAV from real audio; no automatic download of models. Server configuration controls onward traffic.",text.chars().count(),model)
+  }else{
+   if !documented_image_model(&model){return Err("Unsupported exact image model".into())}
+   format!("Send only the reviewed {} characters to OpenAI model {} through /v1/images/generations. Generate ONE 1024 × 1024 low-quality PNG. This is a billable API request and may incur charges; no fallback or retry.",text.chars().count(),model)
+  };
+  let preview=text.chars().take(500).collect::<String>();let review=format!("{description}\n\nReviewed text preview:\n{preview}{}",if text.chars().count()>500{"…"}else{""});
+  if !confirm(&app,"Approve media generation?",review,"Generate"){return Err("Media generation cancelled; no generation request was sent".into())}
+  if !state.try_lock().map_err(error)?.revision_matches(p,revision){return Err("Provider configuration changed; review again".into())}
+  let bytes=if kind==MediaKind::Speech{provider_http::generate_speech(&model,&text)?}else{provider_http::generate_openai_image(key.as_deref().ok_or("OpenAI key missing")?,&model,&text)?};
+  if bytes.len()>MAX_MEDIA_BYTES{return Err("Generated media exceeds limit".into())}
+  let media_state=app.state::<MediaShared>();let mut vault=media_state.try_lock().map_err(error)?;
+  vault.0.retain(|(existing,_,_)|existing!=&id);vault.0.push_back((id,kind,bytes.clone()));while vault.0.len()>4{vault.0.pop_front();}
+  Ok(bytes)
+ }).await.map(tauri::ipc::Response::new)
+}
+#[tauri::command]
+async fn save_generated_media(window:WebviewWindow,app:AppHandle,id:String)->R<()>{
+ guard(&window)?;
+ background(move||{
+  use std::io::Write;
+  let (kind,bytes)={let media=app.state::<MediaShared>();let vault=media.try_lock().map_err(error)?;let (_,kind,bytes)=vault.0.iter().find(|(key,_,_)|key==&id).ok_or("Generated media is no longer in this session")?;(*kind,bytes.clone())};
+  let (ext,label)=if kind==MediaKind::Speech{("wav","WAV audio")}else{("png","PNG image")};
+  let path=app.dialog().file().set_file_name(format!("stonecontext-generated.{ext}")).add_filter(label,&[ext]).blocking_save_file().ok_or("Save cancelled")?.into_path().map_err(error)?;
+  if path.extension().and_then(|s|s.to_str()).map(|s|s.eq_ignore_ascii_case(ext))!=Some(true){return Err(format!("Choose a .{ext} file name"))}
+  let mut opts=std::fs::OpenOptions::new();opts.write(true).create_new(true);
+  #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);}
+  let mut file=opts.open(path).map_err(|e|format!("Choose a new name; existing files are never overwritten: {e}"))?;file.write_all(&bytes).map_err(error)?;Ok(())
+ }).await
+}
 fn main(){
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -288,7 +380,8 @@ fn main(){
         .manage(PendingFolder::default())
         .setup(|app|{let p=app.path().app_data_dir()?.join("private-memory");app.manage(Mutex::new(ai_chat_desktop::memory::MemoryVault::new(p)));Ok(())})
         .manage(ProviderShared::default())
-        .invoke_handler(tauri::generate_handler![pick_workspace_folder,choose_workspace,close_workspace,open_workspace_folder,workspace_scene,set_routine_session,read_file,propose_write,dismiss_write,approve_write,restore_edit,command_spec,run_command,process_status,stop_process,preview_url,provider_key_status,set_provider_key,provider_models,provider_chat,memory_list,memory_save,memory_delete,memory_export,conversation_history,save_conversation_history,clear_conversation_history])
+        .manage(MediaShared::default())
+        .invoke_handler(tauri::generate_handler![pick_workspace_folder,choose_workspace,close_workspace,open_workspace_folder,workspace_scene,set_routine_session,read_file,propose_write,dismiss_write,approve_write,restore_edit,command_spec,run_command,process_status,stop_process,preview_url,provider_key_status,set_provider_key,provider_models,provider_chat,memory_list,memory_save,memory_delete,memory_export,conversation_history,save_conversation_history,clear_conversation_history,system_task_catalog,run_system_task,android_avd_inventory,launch_android_avd,save_text_artifact,media_models,media_model_supported,generate_media,save_generated_media])
         .on_window_event(|w,event|if w.label()=="main"&&matches!(event,tauri::WindowEvent::Destroyed){
             if let Ok(s)=w.state::<Shared>().lock(){for p in s.processes.values(){p.request_stop();}}
         })

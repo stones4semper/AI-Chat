@@ -3,7 +3,7 @@ import {
   User, Copy, Check,
   Edit2, X, Terminal, Code, Archive,
   ArrowDown, RotateCcw, Loader2, Reply, Quote,
-  CheckCheck, Square, Paperclip, ArrowUp, Type, BookOpen
+  CheckCheck, Square, Paperclip, ArrowUp, Type, BookOpen, Image as ImageIcon
 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
@@ -20,6 +20,9 @@ import type {ProviderId} from '@/services/providers';
 import { ProjectBuilder } from '@/components/ProjectBuilder';
 import { MemoryDialog } from '@/components/MemoryDialog';
 import { codeBlockText, copyText } from '@/services/code-copy';
+import {artifactType,completeArtifactFence} from '@/services/artifacts';
+import {ArtifactCard} from '@/components/ArtifactCard';
+import {MediaDialog} from '@/components/MediaDialog';
 
 // UPDATE: Add onStopGeneration and attachments/images to interface
 interface ChatInterfaceProps {
@@ -424,6 +427,7 @@ const ChatInterface: React.FC<ChatInterfaceProps> = ({
   const [input, setInput] = useState('');
   const [projectOpen,setProjectOpen]=useState(false);
   const [memoryOpen,setMemoryOpen]=useState(false);
+  const [mediaOpen,setMediaOpen]=useState(false);
   const [formatOpen,setFormatOpen]=useState(false);
   const [recall,setRecall]=useState<{chatId:string|null;text:string}|null>(null);
   const recalled = recall?.chatId===chatId ? recall?.text : '';
@@ -886,7 +890,7 @@ const ChatInterface: React.FC<ChatInterfaceProps> = ({
   };
 
   // Process message content with full syntax highlighting & command detection
-  const renderMessageContent = (content: string, isUser: boolean) => {
+  const renderMessageContent = (content: string, isUser: boolean, streaming=false) => {
     return (
       <div
         className={`
@@ -904,10 +908,17 @@ const ChatInterface: React.FC<ChatInterfaceProps> = ({
           skipHtml
           remarkPlugins={[remarkGfm]}
           components={{
-            pre({ children }) {
+            pre({ children,node }) {
               if(React.isValidElement<{className?:string;children?:React.ReactNode}>(children)){
                 const lang = /(?:^|\s)language-([^\s]+)/.exec(children.props.className || '')?.[1];
-                return <CodeBlock language={lang} value={codeBlockText(children.props.children)} />;
+                const value=codeBlockText(children.props.children);
+                const type=!isUser?artifactType(lang):null;
+                if(type){
+                  const start=node?.position?.start.offset,end=node?.position?.end.offset;
+                  const complete=typeof start==='number'&&typeof end==='number'&&completeArtifactFence(content.slice(start,end),type);
+                  return <ArtifactCard type={type} content={value} complete={complete} streaming={streaming}/>;
+                }
+                return <CodeBlock language={lang} value={value} />;
               }
               return <pre>{children}</pre>;
             },
@@ -1143,7 +1154,7 @@ const ChatInterface: React.FC<ChatInterfaceProps> = ({
                             </div>
                           )}
 
-                          {displayContent ? renderMessageContent(displayContent, isUser) : null}
+                          {displayContent ? renderMessageContent(displayContent, isUser,isGenerating) : null}
 
                           {!isGenerating&&<div
                             className={`
@@ -1235,6 +1246,7 @@ const ChatInterface: React.FC<ChatInterfaceProps> = ({
           {messageCopyError&&<p role="alert" className="text-xs text-red-600 mb-1">{messageCopyError}</p>}
           <MemoryDialog open={memoryOpen} onClose={()=>setMemoryOpen(false)} chats={chats} currentChatId={chatId} onAttach={text=>{setRecall({chatId,text});setMemoryOpen(false);}}/>
           {recalled&&<div className="mb-2 rounded-lg border border-teal-200 bg-teal-50 p-3 text-xs"><div className="flex justify-between font-medium"><span>Selected local memory · attached to your next sent message</span><button type="button" onClick={()=>setRecall(null)} className="underline">Remove</button></div><pre className="whitespace-pre-wrap max-h-24 overflow-auto mt-1">{recalled}</pre></div>}
+          <MediaDialog open={mediaOpen} onClose={()=>setMediaOpen(false)} provider={provider}/>
           <ProjectBuilder chatId={chatId} open={projectOpen} onClose={()=>setProjectOpen(false)} models={availableModels} provider={provider} manualModel={currentChat?.manualModel} currentModel={currentChat?.model} initialPrompt={projectPrompt}/>
           <div className="sc-composer">
           {formatOpen&&<div className="mb-1 rounded-lg overflow-hidden border border-slate-200">
@@ -1308,6 +1320,7 @@ const ChatInterface: React.FC<ChatInterfaceProps> = ({
                 <button type="button" onClick={()=>setFormatOpen(v=>!v)} aria-expanded={formatOpen} title="Formatting" aria-label="Formatting" className="sc-icon"><Type size={17}/></button>
                 <span className="sc-composer-divider"/>
                 <button type="button" disabled={isLoading} onClick={()=>{setProjectPrompt(input);setProjectOpen(true)}} aria-label="Build source project" className="sc-tool-button"><Archive size={16}/><span>Build source project</span></button>
+                <button type="button" disabled={isLoading} onClick={()=>setMediaOpen(true)} aria-label="Generate media" title="Generate media" className="sc-icon"><ImageIcon size={17}/></button>
                 <button type="button" disabled={isLoading} onClick={()=>setMemoryOpen(true)} aria-label="Open project memory" title="Project memory" className="sc-icon"><BookOpen size={17}/></button>
               </div>
               <div className="sc-composer-right">

@@ -62,7 +62,7 @@ impl MemoryVault {
 pub struct HistoryProject {pub name:String,pub root:String,#[serde(default)] pub pinned:bool,#[serde(default)] pub folders:Vec<String>}
 #[derive(Clone,Debug,Deserialize,Serialize)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
-pub struct HistoryMessage {pub role:String,pub content:String,pub provider:Option<String>,pub model:Option<String>,pub error:Option<bool>}
+pub struct HistoryMessage {pub role:String,pub content:String,pub provider:Option<String>,pub model:Option<String>,pub error:Option<bool>,#[serde(default)] pub local_only:bool}
 #[derive(Clone,Debug,Deserialize,Serialize)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
 pub struct HistoryThread {pub id:u64,pub title:String,pub root:Option<String>,pub messages:Vec<HistoryMessage>,#[serde(default)] pub archived:bool,#[serde(default)] pub pinned:bool,#[serde(default)] pub locked:bool}
@@ -104,7 +104,7 @@ impl MemoryVault{
  use super::*;
  #[test]fn history_round_trip_private_and_no_attachment_fields(){
   let t=tempfile::tempdir().unwrap();let d=t.path().join("private");let vault=MemoryVault::new(d.clone());
-  let h=ConversationHistory{projects:vec![HistoryProject{name:"Project".into(),root:d.to_string_lossy().into(),pinned:false,folders:vec![]}],threads:vec![HistoryThread{id:1,title:"Test".into(),root:Some(d.to_string_lossy().into()),archived:false,pinned:false,locked:false,messages:vec![HistoryMessage{role:"user".into(),content:"hello".into(),provider:None,model:None,error:None}]}]};
+  let h=ConversationHistory{projects:vec![HistoryProject{name:"Project".into(),root:d.to_string_lossy().into(),pinned:false,folders:vec![]}],threads:vec![HistoryThread{id:1,title:"Test".into(),root:Some(d.to_string_lossy().into()),archived:false,pinned:false,locked:false,messages:vec![HistoryMessage{role:"user".into(),content:"hello".into(),provider:None,model:None,error:None,local_only:false}]}]};
   vault.save_history(&h).unwrap();assert_eq!(MemoryVault::new(d).history().unwrap().threads[0].messages[0].content,"hello");
   assert!(serde_json::from_str::<HistoryMessage>(r#"{"role":"user","content":"a","provider":null,"model":null,"error":null,"attachment":"secret"}"#).is_err());
   assert!(vault.save_history(&ConversationHistory::default()).is_ok());assert!(vault.history().unwrap().threads.is_empty());

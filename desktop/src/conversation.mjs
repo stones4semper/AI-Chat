@@ -2,7 +2,7 @@
 export const byteLength=s=>new TextEncoder().encode(s).length;
 export function boundedHistory(messages,maxBytes){
   const out=[];let bytes=0;
-  for(const item of messages.filter(m=>!m.error).slice(-16).reverse()){
+  for(const item of messages.filter(m=>!m.error&&!m.localOnly).slice(-16).reverse()){
     const content=item.plan?item.content+"\nProposed files (not proof of writes): "+item.plan.files.map(f=>f.path).join(", ")+"\nSuggested commands (not proof of execution): "+item.plan.commands.join(", "):item.content;
     const size=byteLength(content);
     if(bytes+size>maxBytes)break;
