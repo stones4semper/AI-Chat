@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#17283F"/><stop offset="1" stop-color="#0C1324"/></linearGradient>
+    <linearGradient id="upper" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#86F6E8"/><stop offset="1" stop-color="#25A5CE"/></linearGradient>
+    <linearGradient id="lower" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#8AA0FF"/><stop offset="1" stop-color="#6476F3"/></linearGradient>
+  </defs>
+  <rect x="20" y="20" width="472" height="472" rx="110" fill="url(#bg)"/>
+  <rect x="23" y="23" width="466" height="466" rx="107" fill="none" stroke="#36506A" stroke-opacity=".72" stroke-width="3"/>
+  <!-- Two offset, interlocking conversation layers; negative-space S connects them. -->
+  <path d="M344 119H214c-71 0-122 46-122 105s51 105 122 105h68l-35-40h-33c-47 0-76-26-76-65s29-65 76-65h99l-33 38 50 0 45-52z" fill="url(#upper)"/>
+  <path d="M168 393h130c71 0 122-46 122-105s-51-105-122-105h-68l35 40h33c47 0 76 26 76 65s-29 65-76 65h-99l33-38-50 0-45 52z" fill="url(#lower)"/>
+  <circle cx="374" cy="124" r="14" fill="#A8F8EC"/>
+  <circle cx="138" cy="388" r="14" fill="#ADB7FF"/>
+</svg>

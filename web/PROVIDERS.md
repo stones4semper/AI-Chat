@@ -1,0 +1,11 @@
+# StoneContext AI — local web setup
+
+Run `npm ci` and `npm run dev` in web. Use the loopback URL printed by Vite. For production preview run `npm run build && npm run preview`. The server middleware is required; a static-only hosting service does not provide the provider proxy. Do not expose this single-user local server to the internet.
+
+- Ollama: start your local server at 127.0.0.1:11434; no API key is required. Both its Settings card and the chat selector discover exact installed model tags.
+- LM Studio: start the local server at 127.0.0.1:1234 and load a model. No API key is required for the default local server. If you deliberately enabled authentication in LM Studio, expand Advanced: optional local authentication in Settings to enter its token.
+- OpenAI, Claude / Anthropic, DeepSeek Cloud: enter their respective API keys in Provider Settings. Keys remain in the local server's process memory only; a server restart or Clear key removes them. Do not enter keys into chat. Model discovery uses the provider API; a manual exact model identifier can be used when listing is unavailable. API usage may cost money, separately from consumer subscriptions. No automatic fallback.
+
+Settings labels local and cloud providers independently. Selecting Ollama or LM Studio automatically lists discovered exact model IDs, without showing a key form. Changing local models/providers keeps the same conversation. A move to a cloud provider asks whether to send the prior conversation to the new provider, start a new chat, or cancel. The latest 100 messages / 36,000 text characters are bounded for model context, plus a per-request attachment limit; saved older messages are not deleted. A warning is shown when history is shortened. Cloud mode sends your selected conversation and attachments to that provider. A source project can be explicitly included in a new project-generation request; cloud generation requires a separate prompt confirmation.
+
+Verification: `npm run build`; `node --test tests/*.test.ts tests/*.test.mjs`; optional Chromium browser smoke using synthetic responses only: `PLAYWRIGHT_MODULE=/path/to/playwright/index.mjs CHROMIUM_EXECUTABLE=/path/to/chromium node tests/multiprovider-browser.mjs`. No real paid API calls or keys are used.

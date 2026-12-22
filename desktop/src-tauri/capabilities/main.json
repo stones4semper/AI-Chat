@@ -1,0 +1,1 @@
+{"identifier":"main-access","description":"Local workspace UI only; native dialogs gate write, command and preview operations.","windows":["main"],"permissions":["core:default"]}

@@ -1,0 +1,50 @@
+const {chromium}=await import(process.env.PLAYWRIGHT_MODULE||'playwright');
+import assert from 'node:assert/strict';
+const browser=await chromium.launch({headless:true,...(process.env.CHROMIUM_EXECUTABLE?{executablePath:process.env.CHROMIUM_EXECUTABLE}:{})});
+const context=await browser.newContext({permissions:['clipboard-read','clipboard-write'],acceptDownloads:true,viewport:{width:1366,height:900}});
+try{
+ const page=await context.newPage();
+ const errors=[];page.on('pageerror',e=>errors.push(e.message));
+ await page.goto(process.env.PREVIEW_URL||'http://127.0.0.1:4180/');
+ const builder=page.getByRole('button',{name:'Build source project'});
+ await builder.waitFor({timeout:20000});
+ await builder.click();
+ const dialog=page.locator('dialog[open]');
+ await dialog.getByRole('textbox',{name:'Describe your project'}).fill('Create a three-page company profile website');
+ await dialog.getByRole('button',{name:'Generate source files'}).click();
+ await dialog.getByText('Generated 4 source files.',{exact:false}).waitFor({timeout:10000});
+ await dialog.getByRole('button',{name:'about.html',exact:true}).click();
+ assert.equal(await dialog.locator('pre code').textContent(),'<h1>About</h1>');
+ await dialog.getByRole('button',{name:'Copy file'}).click();
+ assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),'<h1>About</h1>');
+ const [download]=await Promise.all([page.waitForEvent('download'),dialog.getByRole('button',{name:'Download ZIP'}).click()]);
+ await download.saveAs(process.env.DOWNLOAD_PATH||'ai-chat-smoke-download.zip');assert.equal(download.suggestedFilename(),'company-profile.zip');
+ await dialog.getByRole('button',{name:'Close project builder'}).click();
+ const textarea=page.getByRole('textbox',{name:'Message',exact:true});await textarea.fill('Show a command and PHP');await textarea.press('Enter');
+ const cmd=page.getByRole('button',{name:'Copy command',exact:true});
+ await cmd.waitFor({timeout:15000});await cmd.click();assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),'# Keep comment\nnpm run dev');
+ const code=page.getByRole('button',{name:'Copy code',exact:true});await code.waitFor({timeout:5000});await code.click();assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),'<?php echo "hello";');
+ // Existing rendered assistant code cards are on the page; the menu must win hit-testing.
+ const modelToggle=page.getByRole('button',{name:'Select model',exact:true});
+ await modelToggle.click();
+ const menu=page.getByRole('group',{name:'Installed models'});
+ await menu.waitFor();
+ const nextModel=menu.getByRole('button',{name:'qwen2.5-coder:7b',exact:true});
+ await nextModel.waitFor();
+ const overlap=await nextModel.evaluate(element=>{
+   const rect=element.getBoundingClientRect();
+   const point=document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2);
+   const bounds=document.getElementById('installed-model-menu').getBoundingClientRect();
+   return {hit:element.contains(point),withinViewport:bounds.left>=0&&bounds.right<=window.innerWidth&&bounds.top>=0&&bounds.bottom<=window.innerHeight};
+ });
+ assert(overlap.hit,'Lower model entry is covered by another UI element');assert(overlap.withinViewport,'Menu exceeds viewport');
+ await nextModel.click();assert.equal(await modelToggle.getAttribute('aria-expanded'),'false');
+ assert((await modelToggle.textContent()).includes('qwen2.5-coder:7b'));
+ await modelToggle.click();await menu.waitFor();await page.keyboard.press('Escape');assert.equal(await menu.isVisible(),false);
+ await page.setViewportSize({width:420,height:800});
+ await modelToggle.click();await menu.waitFor();
+ const mobile=await menu.evaluate(element=>{const b=element.getBoundingClientRect();return b.left>=0&&b.right<=window.innerWidth&&b.top>=0&&b.bottom<=window.innerHeight;});
+ assert(mobile,'Narrow viewport menu is clipped');
+ await page.keyboard.press('Escape');
+ assert.equal(errors.length,0,errors.join('\n'));console.log('UI smoke passed: generate, file preview and copy, ZIP download, shell and PHP code copy. Model menu overlays existing messages, selects correctly, and stays within mobile viewport. No page errors.');
+}finally{await browser.close();}

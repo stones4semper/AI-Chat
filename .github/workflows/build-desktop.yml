@@ -1,0 +1,61 @@
+name: Build StoneContext Desktop
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'desktop/**'
+      - '.github/workflows/build-desktop.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: Windows-x64
+            bundles: nsis
+          - os: macos-15
+            name: macOS-Apple-Silicon
+            bundles: dmg
+          - os: macos-15-intel
+            name: macOS-Intel
+            bundles: dmg
+          - os: ubuntu-22.04
+            name: Linux-x64
+            bundles: deb,appimage
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf libssl-dev libclang-dev build-essential pkg-config
+
+      - name: Install Rust
+        run: rustup update stable
+
+      - name: Install frontend dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Build installer
+        working-directory: desktop
+        run: npm run tauri build -- --bundles ${{ matrix.bundles }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StoneContext-${{ matrix.name }}
+          path: desktop/src-tauri/target/release/bundle/**/*
+          if-no-files-found: error
